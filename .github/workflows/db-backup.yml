@@ -1,0 +1,65 @@
+# DB の定期バックアップ（05 §0 A4）
+# 毎週月曜 3:17（日本時間）と、Actions の画面から手動で実行できる。
+# 暗号化したバックアップを、この実行の「Artifacts」に30日間置く。
+# リポジトリは公開なので、ファイルは必ず暗号化してから置く（復元の手順は 04 §6.1）。
+#
+# 事前に Settings → Secrets and variables → Actions に次の2つを登録する。
+#   SUPABASE_DB_URL   … Supabase の Session pooler の接続 URI（パスワード入り）
+#   BACKUP_PASSPHRASE … 暗号化のパスワード（復元に必要。パスワード管理ソフトに控える）
+# 未登録のあいだは何もせずに成功で終わる。
+name: DB backup
+
+on:
+  schedule:
+    - cron: "17 18 * * 0" # UTC の日曜 18:17 = 日本時間の月曜 3:17
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+      BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+    steps:
+      - name: Secrets の確認
+        id: check
+        run: |
+          if [ -z "$SUPABASE_DB_URL" ] || [ -z "$BACKUP_PASSPHRASE" ]; then
+            echo "::notice::SUPABASE_DB_URL と BACKUP_PASSPHRASE が未登録のため、バックアップを取りませんでした。"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.ready == 'true'
+
+      # Supabase の PostgreSQL（15 / 17）より古い pg_dump は使えないため、PostgreSQL 公式の 17 を入れる
+      - name: pg_dump 17 を入れる
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y -qq postgresql-client-17
+          echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
+
+      - name: バックアップを取って暗号化する
+        if: steps.check.outputs.ready == 'true'
+        run: bash scripts/db-backup.sh backup
+
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.ready == 'true'
+        with:
+          name: db-backup-${{ github.run_number }}
+          path: backup/*.dump.gpg
+          retention-days: 30
+          if-no-files-found: error
